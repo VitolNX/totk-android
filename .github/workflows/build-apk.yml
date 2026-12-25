@@ -68,12 +68,16 @@ jobs:
 
           def find_release_apk(repo):
               try:
-                  rel = get_json(f'https://api.github.com/repos/{repo}/releases/latest')
+                  rels = get_json(f'https://api.github.com/repos/{repo}/releases?per_page=10')
               except Exception:
                   return None
-              for asset in rel.get('assets', []):
-                  if asset.get('name', '').endswith('.apk'):
-                      return asset.get('browser_download_url')
+              for rel in rels:
+                  if rel.get('draft'):
+                      continue
+                  for asset in rel.get('assets', []):
+                      if asset.get('name', '').endswith('.apk'):
+                          print(f"Matched release {rel.get('tag_name')} ({asset.get('name')})")
+                          return asset.get('browser_download_url')
               return None
 
           if not url:
