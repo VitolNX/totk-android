@@ -162,6 +162,22 @@ class SaveMetadataTests(unittest.TestCase):
         self.assertEqual(result, {'export': 'option.sav', 'sync': 'pushed ', 'fetch': 'option.sav',
                                   'backup': 'option.sav', 'preserved': 'true', 'restore': 'option.sav'})
 
+    def test_mirror_fixed_sync_in_place_direct_and_saf(self):
+        for mode in ('direct', 'saf'):
+            with self.subTest(mode=mode):
+                result = self.run_probe('mirror-inplace', 'inplace-' + mode, mode)
+                self.assertEqual(result, {
+                    'r1': 'pushed',
+                    'r2': 'pushed',
+                    'no_dup': 'true',
+                    'kept_unchanged': 'true',
+                    'orphan_gone': 'true',
+                    'r3': 'pulled',
+                    'pulled_matches': 'true',
+                    'r4': 'incomplete',
+                    'user_preserved': 'true',
+                })
+
 
 if __name__ == '__main__':
     unittest.main()

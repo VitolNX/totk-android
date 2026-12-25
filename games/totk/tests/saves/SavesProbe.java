@@ -89,6 +89,7 @@ public final class SavesProbe {
     /** A save folder on a plain directory, with no rename at all (like a provider without FLAG_SUPPORTS_RENAME). */
     private static final class DirStore implements SaveManager.Store {
         final File top; int failAfter;
+        final List<String> written = new ArrayList<>(), deleted = new ArrayList<>();
         DirStore(File top, int failAfter) { this.top = top; this.failAfter = failAfter; }
         @Override public List<String> dirs() {
             List<String> out = new ArrayList<>();
@@ -106,7 +107,6 @@ public final class SavesProbe {
         @Override public void write(String dir, String path, File source) throws IOException {
             File target = new File(new File(top, dir), path);
             target.getParentFile().mkdirs();
-            if (target.exists()) throw new IOException("exists " + path);
             byte[] bytes = Files.readAllBytes(source.toPath());
             if (failAfter == 0) {
                 try (OutputStream out = new FileOutputStream(target)) { out.write(bytes, 0, bytes.length / 2); }
@@ -114,6 +114,16 @@ public final class SavesProbe {
             }
             if (failAfter > 0) failAfter--;
             try (OutputStream out = new FileOutputStream(target)) { out.write(bytes); }
+            written.add(path);
+        }
+        @Override public void deleteFile(String dir, String path) throws IOException {
+            File root = new File(top, dir), target = new File(root, path);
+            if (target.exists() && !target.delete()) throw new IOException("cannot remove " + target);
+            deleted.add(path);
+            for (File parent = target.getParentFile(); parent != null && !parent.equals(root); parent = parent.getParentFile()) {
+                String[] children = parent.list();
+                if (children == null || children.length != 0 || !parent.delete()) break;
+            }
         }
         @Override public void deleteDir(String dir) { SaveManager.delete(new File(top, dir)); }
     }
@@ -151,6 +161,7 @@ public final class SavesProbe {
         private void mutated() { mutations++; throw new AssertionError("mutated store before manifest preflight"); }
         @Override public void createDir(String dir) { mutated(); }
         @Override public void write(String dir, String path, File source) { mutated(); }
+        @Override public void deleteFile(String dir, String path) { mutated(); }
         @Override public void deleteDir(String dir) { mutated(); }
     }
     /** Exact encoded byte length, with components at most 121 UTF-8 bytes including the unique filename. */
@@ -420,11 +431,17 @@ public final class SavesProbe {
                         answer = out.toString();
                         break;
                     }
-                    case "push": {
+                    case "push":
+                    case "push-log": {
                         DirStore store = new DirStore(new File(w[1]), Integer.parseInt(w[3]));
                         SaveManager.FolderState state = SaveManager.readFolder(store);
                         SaveManager.Manifest m = SaveManager.manifest(new File(w[2]), null, "probe", "host", 0);
-                        try { answer = SaveManager.push(store, new File(w[2]), m, state); }
+                        try {
+                            String dir = SaveManager.push(store, new File(w[2]), m, state);
+                            answer = w[0].equals("push-log")
+                                    ? dir + " writes=" + String.join(",", store.written) + " deletes=" + String.join(",", store.deleted)
+                                    : dir;
+                        }
                         catch (IOException killed) { answer = "killed"; }
                         break;
                     }

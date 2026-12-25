@@ -271,8 +271,8 @@ class SavesTests(unittest.TestCase):
         self.assertEqual(tree(self.dir / 'folder'), expected)
         top = self.dir / 'mirror'
         top.mkdir()
-        self.assertEqual(self.one('push', top, live, -1), 'sync-000001')
-        self.assertEqual(self.one('read', top), f'gen sync-000001 {MAX_SAVE_FILES}')
+        self.assertEqual(self.one('push', top, live, -1), 'sync')
+        self.assertEqual(self.one('read', top), f'gen sync {MAX_SAVE_FILES}')
         self.assertEqual(self.one('fetch', top, self.dir / 'fetched'), f'ok {MAX_SAVE_FILES}')
         self.assertEqual(tree(self.dir / 'fetched'), expected)
         self.assertEqual(manifest_file.read_bytes(), manifest, 'sync must not delete existing live metadata')
@@ -559,26 +559,77 @@ class SavesTests(unittest.TestCase):
         top.mkdir()
         first, second = save_set(self.dir / 'first', slots=(0, 1), seed=1), save_set(self.dir / 'second', slots=(0, 1, 2), seed=5)
         self.assertEqual(self.one('read', top), 'none')
-        self.assertEqual(self.one('push', top, first, -1), 'sync-000001')
-        # killed after 3 files of the next upload, then killed while writing its manifest: the first copy still stands
-        crashed = self.probe(('push', top, second, 3), ('read', top), ('push', top, second, 14), ('read', top))
-        self.assertEqual(crashed, ['killed', 'gen sync-000001 10', 'killed', 'gen sync-000001 10'])
-        self.assertTrue((top / 'sync-000003/totk-native-saves.json').is_file(), 'the torn manifest is really there')
+        # First push writes to the fixed sync/ folder with manifest last.
+        self.assertEqual(self.one('push', top, first, -1), 'sync')
+        self.assertEqual(self.one('read', top), 'gen sync 10')
         self.assertEqual(self.one('fetch', top, self.dir / 'got1'), 'ok 10')
         self.assertEqual(tree(self.dir / 'got1'), tree(first))
-        # a complete upload replaces every older generation (finished or not)
-        self.assertEqual(self.one('push', top, second, -1), 'sync-000004')
-        self.assertEqual(sorted(p.name for p in top.iterdir()), ['sync-000004'])
+        # Killed mid-upload while updating in place: partial file mismatches the old manifest -> incomplete.
+        self.assertEqual(self.one('push', top, second, 3), 'killed')
+        self.assertTrue(self.one('read', top).startswith('incomplete sync/'))
+        # Killed while writing the manifest (4 already-matching files are skipped, 10 rewritten, manifest is write #10):
+        # torn manifest is reported incomplete (never treated as empty).
+        self.assertEqual(self.one('push', top, second, 10), 'killed')
+        self.assertTrue((top / 'sync/totk-native-saves.json').is_file(), 'the torn manifest is really there')
+        self.assertEqual(self.one('read', top), 'incomplete sync/totk-native-saves.json')
+        # A subsequent complete upload recovers sync/ cleanly.
+        self.assertEqual(self.one('push', top, second, -1), 'sync')
+        self.assertEqual(sorted(p.name for p in top.iterdir()), ['sync'])
+        self.assertEqual(self.one('read', top), 'gen sync 14')
         self.assertEqual(self.one('fetch', top, self.dir / 'got2'), 'ok 14')
         self.assertEqual(tree(self.dir / 'got2'), tree(second))
-        # mixed: a file swapped for one of the same size after the manifest was written -> refused on fetch
-        target = top / 'sync-000004/slot_02/progress.sav'
+        # Mixed: a file swapped for one of the same size after the manifest was written -> refused on fetch.
+        target = top / 'sync/slot_02/progress.sav'
         target.write_bytes(b'?' * target.stat().st_size)
         self.assertEqual(self.one('fetch', top, self.dir / 'got3'), 'invalid incomplete')
         self.assertFalse((self.dir / 'got3').exists())
-        # mixed: a listed file missing -> the folder reads as incomplete, nothing is taken from it
-        (top / 'sync-000004/slot_01/footprint.sav').unlink()
-        self.assertEqual(self.one('read', top), 'incomplete sync-000004/slot_01/footprint.sav')
+        # Mixed: a listed file missing -> the folder reads as incomplete, nothing is taken from it.
+        (top / 'sync/slot_01/footprint.sav').unlink()
+        self.assertEqual(self.one('read', top), 'incomplete sync/slot_01/footprint.sav')
+
+    def test_fixed_sync_incremental_update_orphans_and_legacy_migration(self):
+        top = self.dir / 'TotK Native saves'
+        top.mkdir()
+        live = save_set(self.dir / 'live', slots=(0, 1), seed=1, option=True)
+        # Initial push writes all files + manifest last.
+        first_log = self.one('push-log', top, live, -1)
+        self.assertTrue(first_log.startswith('sync writes='), first_log)
+        written = first_log.split('writes=', 1)[1].split(' deletes=', 1)[0].split(',')
+        self.assertEqual(written[-1], 'totk-native-saves.json')
+        self.assertEqual(len(written), len(tree(live)) + 1)
+
+        # Modify only one file and remove slot_01 entirely: only the changed file + manifest are written,
+        # and slot_01's files + empty directory are removed.
+        (live / 'option.sav').write_bytes(b'\x99' * 560)
+        shutil.rmtree(live / 'slot_01')
+        inc_log = self.one('push-log', top, live, -1)
+        self.assertTrue(inc_log.startswith('sync writes=option.sav,totk-native-saves.json deletes='), inc_log)
+        deleted = sorted(inc_log.split('deletes=', 1)[1].split(','))
+        self.assertEqual(deleted, ['slot_01/caption.sav', 'slot_01/direct_file_save_related.sav',
+                                   'slot_01/footprint.sav', 'slot_01/progress.sav'])
+        self.assertFalse((top / 'sync/slot_01').exists(), 'empty orphan directory removed')
+        self.assertEqual(self.one('fetch', top, self.dir / 'fetched'), f'ok {len(tree(live))}')
+        self.assertEqual(tree(self.dir / 'fetched'), tree(live))
+
+        # Unmanifested user files inside sync/ are reported incomplete, never treated as empty.
+        (top / 'sync/totk-native-saves.json').unlink()
+        self.assertEqual(self.one('read', top), 'incomplete sync/totk-native-saves.json')
+
+        # Legacy migration: an existing sync-000074 is readable; if a migration push crashes mid-way,
+        # sync-000074 still stands as fallback; once migration completes, sync-000074 is removed.
+        legacy_top = self.dir / 'Legacy'
+        legacy_top.mkdir()
+        self.assertEqual(self.one('push', legacy_top, live, -1), 'sync')
+        (legacy_top / 'sync').rename(legacy_top / 'sync-000074')
+        self.assertEqual(self.one('read', legacy_top), f'gen sync-000074 {len(tree(live))}')
+        updated = save_set(self.dir / 'updated', slots=(0, 1), seed=7, option=True)
+        self.assertEqual(self.one('push', legacy_top, updated, 2), 'killed')
+        self.assertEqual(self.one('read', legacy_top), f'gen sync-000074 {len(tree(live))}')
+        self.assertEqual(self.one('push', legacy_top, updated, -1), 'sync')
+        self.assertEqual(sorted(p.name for p in legacy_top.iterdir()), ['sync'])
+        self.assertEqual(self.one('read', legacy_top), f'gen sync {len(tree(updated))}')
+        self.assertEqual(self.one('fetch', legacy_top, self.dir / 'migrated'), f'ok {len(tree(updated))}')
+        self.assertEqual(tree(self.dir / 'migrated'), tree(updated))
 
     def test_sync_decision_table(self):
         a, b, c = (save_set(self.dir / n, slots=(0, 1), seed=s) for n, s in (('a', 1), ('b', 2), ('c', 3)))

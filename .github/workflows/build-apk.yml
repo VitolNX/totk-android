@@ -1,0 +1,175 @@
+name: Build Patched APK (repack classes.dex)
+
+on:
+  workflow_dispatch:
+    inputs:
+      apk_url:
+        description: 'Direct URL to the base official APK (leave empty to auto-fetch latest release from upstream)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+
+      - name: Install cryptography for APK signing
+        run: python -m pip install cryptography==50.0.2
+
+      - name: Ensure Android SDK platform >= 33 and build-tools
+        run: |
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          echo "Using ANDROID_HOME=$SDK"
+          if ! ls "$SDK"/platforms/android-3*/android.jar >/dev/null 2>&1 || ! ls "$SDK"/build-tools/*/d8 >/dev/null 2>&1; then
+            yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0"
+          fi
+
+      - name: Compile patched classes.dex
+        run: |
+          python games/totk/android/apk/build_dex.py --out "$RUNNER_TEMP/classes.dex"
+
+      - name: Download base official APK
+        env:
+          INPUT_APK_URL: ${{ inputs.apk_url }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import json, os, urllib.request
+
+          url = os.environ.get('INPUT_APK_URL', '').strip()
+          headers = {'User-Agent': 'totk-android-workflow', 'Accept': 'application/vnd.github+json'}
+          token = os.environ.get('GH_TOKEN', '').strip()
+          if token:
+              headers['Authorization'] = f'Bearer {token}'
+
+          def get_json(api_url):
+              req = urllib.request.Request(api_url, headers=headers)
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return json.loads(r.read().decode('utf-8'))
+
+          def find_release_apk(repo):
+              try:
+                  rel = get_json(f'https://api.github.com/repos/{repo}/releases/latest')
+              except Exception:
+                  return None
+              for asset in rel.get('assets', []):
+                  if asset.get('name', '').endswith('.apk'):
+                      return asset.get('browser_download_url')
+              return None
+
+          if not url:
+              repo = os.environ['GITHUB_REPOSITORY']
+              url = find_release_apk(repo)
+              if not url:
+                  info = get_json(f'https://api.github.com/repos/{repo}')
+                  parent = (info.get('parent') or {}).get('full_name')
+                  if parent:
+                      print(f'Checking upstream releases: {parent}')
+                      url = find_release_apk(parent)
+              if not url:
+                  raise SystemExit(
+                      'Could not auto-find an official .apk in GitHub Releases. '
+                      'Re-run this workflow and paste the direct .apk URL in the "apk_url" input.'
+                  )
+
+          print(f'Downloading base APK from: {url}')
+          out = os.path.join(os.environ['RUNNER_TEMP'], 'base.apk')
+          req = urllib.request.Request(url, headers={'User-Agent': 'totk-android-workflow'})
+          with urllib.request.urlopen(req, timeout=180) as r, open(out, 'wb') as f:
+              while True:
+                  chunk = r.read(1 << 20)
+                  if not chunk:
+                      break
+                  f.write(chunk)
+          print(f'Downloaded {os.path.getsize(out)} bytes -> {out}')
+          PY
+
+      - name: Prepare signing key
+        env:
+          APK_SIGNING_KEY_B64: ${{ secrets.APK_SIGNING_KEY_B64 }}
+        run: |
+          if [ -n "$APK_SIGNING_KEY_B64" ]; then
+            echo "$APK_SIGNING_KEY_B64" | base64 -d > "$RUNNER_TEMP/apk-key.pem"
+            chmod 600 "$RUNNER_TEMP/apk-key.pem"
+            echo "USING_SECRET_KEY=true" >> "$GITHUB_ENV"
+            echo "Using signing key from secret APK_SIGNING_KEY_B64."
+          else
+            echo "USING_SECRET_KEY=false" >> "$GITHUB_ENV"
+            echo "No APK_SIGNING_KEY_B64 secret found: a new key will be generated and included in the artifact."
+          fi
+
+      - name: Repack APK with new classes.dex and sign (v1 + v2 + v3)
+        run: |
+          python - <<'PY'
+          import os, sys, time, zipfile
+          from pathlib import Path
+
+          sys.path.insert(0, str(Path('games/totk/android/apk').resolve()))
+          import build_apk
+
+          tmp = Path(os.environ['RUNNER_TEMP'])
+          base_apk = tmp / 'base.apk'
+          new_dex = tmp / 'classes.dex'
+          key_path = tmp / 'apk-key.pem'
+          out_dir = tmp / 'out'
+          out_dir.mkdir(parents=True, exist_ok=True)
+          out_apk = out_dir / 'totk-native-sync.apk'
+
+          skip_meta = {'META-INF/MANIFEST.MF', 'META-INF/CERT.SF', 'META-INF/CERT.RSA', 'META-INF/CERT.EC'}
+          entries = []
+          replaced_dex = False
+          with zipfile.ZipFile(base_apk, 'r') as z:
+              for info in z.infolist():
+                  name = info.filename
+                  if name in skip_meta or (name.startswith('META-INF/') and name.endswith(('.SF', '.RSA', '.EC', '.DSA'))):
+                      continue
+                  if name == 'classes.dex':
+                      entries.append((name, new_dex.read_bytes()))
+                      replaced_dex = True
+                  else:
+                      entries.append((name, z.read(name)))
+
+          if not replaced_dex:
+              raise SystemExit('classes.dex not found in base APK')
+
+          key, cert = build_apk.load_key(key_path, make=True)
+          entries = build_apk.v1_files(entries, key, cert) + entries
+          stamp = time.gmtime()[:6]
+          apk_bytes = build_apk.v2_sign(build_apk.write_zip(entries, stamp), key, cert)
+          out_apk.write_bytes(apk_bytes)
+          print(f'Wrote signed APK: {out_apk} ({len(apk_bytes) / (1 << 20):.1f} MiB)')
+          PY
+
+      - name: Verify APK signatures with apksigner
+        run: |
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          APKSIGNER=$(ls -1 "$SDK"/build-tools/*/apksigner | sort -V | tail -n 1)
+          "$APKSIGNER" verify -v --print-certs "$RUNNER_TEMP/out/totk-native-sync.apk"
+          "$APKSIGNER" verify -v --min-sdk-version 24 "$RUNNER_TEMP/out/totk-native-sync.apk"
+
+      - name: Upload patched APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: totk-native-sync-apk
+          path: ${{ runner.temp }}/out/totk-native-sync.apk
+          retention-days: 14
+

@@ -229,22 +229,27 @@ class DirectAccessTests(unittest.TestCase):
         live = save_set(self.dir / 'live', slots=(0, 1), option=True)
         top = self.dir / 'folder/TotK Native saves'; top.mkdir(parents=True)
         first, read1 = self.probe(('fspush', top, live), ('fsread', top))
-        self.assertEqual(first, 'sync-000001')
-        self.assertEqual(read1, f'gen sync-000001 {len(tree(live))}')
-        # A killed upload: a later generation with a hidden partial file and no manifest never counts.
-        torn = top / 'sync-000002/slot_00'; torn.mkdir(parents=True)
-        (torn / '.progress.sav.partial').write_bytes(b'half')
-        self.assertEqual(self.probe(('fsread', top))[0], f'gen sync-000001 {len(tree(live))}')
+        self.assertEqual(first, 'sync')
+        self.assertEqual(read1, f'gen sync {len(tree(live))}')
+        # Unchanged files keep their mtime when another file is updated in place; hidden .partial leftovers are ignored.
+        untouched = top / 'sync/album/000_Photo.jpg'
+        os.utime(untouched, (1_600_000_000, 1_600_000_000))
+        (top / 'sync/slot_00/.progress.sav.partial').write_bytes(b'half')
+        self.assertEqual(self.probe(('fsread', top))[0], f'gen sync {len(tree(live))}')
         (live / 'slot_00/progress.sav').write_bytes(b'newer save')
+        shutil.rmtree(live / 'slot_01')
+        # Also verify legacy sync-000001 leftovers are cleaned up on push.
+        (top / 'sync-000001').mkdir()
         second, read2, fetched = self.probe(('fspush', top, live), ('fsread', top), ('fsfetch', top, self.dir / 'staged'))
-        self.assertEqual(second, 'sync-000003')
-        self.assertEqual(read2, f'gen sync-000003 {len(tree(live))}')
+        self.assertEqual(second, 'sync')
+        self.assertEqual(read2, f'gen sync {len(tree(live))}')
         self.assertEqual(fetched, f'ok {len(tree(live))}')
         self.assertEqual(tree(self.dir / 'staged'), tree(live))
-        self.assertEqual(sorted(p.name for p in top.iterdir()), ['sync-000003'])   # older generations removed after the push
-        self.assertFalse([p for p in top.rglob('*') if p.name.endswith('.partial')])
+        self.assertEqual(sorted(p.name for p in top.iterdir()), ['sync'])   # legacy folders removed after the push
+        self.assertEqual(int(untouched.stat().st_mtime), 1_600_000_000, 'unchanged file was not rewritten')
+        self.assertFalse((top / 'sync/slot_01').exists(), 'orphan directory was removed')
         # A file changed in place behind the manifest's back: refused on fetch.
-        victim = top / 'sync-000003/option.sav'
+        victim = top / 'sync/option.sav'
         victim.write_bytes(bytes(len(victim.read_bytes())))
         self.assertTrue(self.probe(('fsfetch', top, self.dir / 'staged2'))[0].startswith('invalid'))
 

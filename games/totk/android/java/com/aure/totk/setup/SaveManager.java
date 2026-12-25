@@ -1337,9 +1337,9 @@ final class SaveManager {
         finally { delete(staged); }
     }
 
-    // ---------- the save folder: one generation folder per sync ----------
+    // ---------- the save folder: fixed sync folder updated in place ----------
     /** The save folder's top directory (TOP) through a provider that may have no atomic rename (Storage Access
-     * Framework). Paths are '/'-separated and relative to a generation folder. */
+     * Framework). Paths are '/'-separated and relative to a sync folder inside TOP. */
     interface Store {
         /** Names of the folders directly inside TOP. */
         List<String> dirs() throws IOException;
@@ -1347,8 +1347,10 @@ final class SaveManager {
         Map<String, long[]> files(String dir) throws IOException;
         InputStream open(String dir, String path) throws IOException;
         void createDir(String dir) throws IOException;
-        /** Create TOP/dir/path (a new file; parent folders are created) with source's bytes. */
+        /** Create or overwrite TOP/dir/path (parent folders are created) with source's bytes. */
         void write(String dir, String path, File source) throws IOException;
+        /** Remove TOP/dir/path if present, along with any empty parent directories inside dir. */
+        void deleteFile(String dir, String path) throws IOException;
         void deleteDir(String dir) throws IOException;
     }
     /** The save folder as a real directory (All files access, a picked folder with a real path): plain file I/O instead
@@ -1404,6 +1406,15 @@ final class SaveManager {
             } catch (IOException failed) { temp.delete(); throw failed; }
             Files.move(temp.toPath(), out.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
         }
+        @Override public void deleteFile(String dir, String path) throws IOException {
+            if (path.startsWith("/") || path.contains("..")) throw new IOException("bad file name " + path);
+            File root = dir(dir), target = new File(root, path);
+            if (target.exists() && !target.delete()) throw new IOException("cannot remove " + target);
+            for (File parent = target.getParentFile(); parent != null && !parent.equals(root); parent = parent.getParentFile()) {
+                String[] children = parent.list();
+                if (children == null || children.length != 0 || !parent.delete()) break;
+            }
+        }
         @Override public void deleteDir(String dir) throws IOException {
             File d = dir(dir);
             delete(d);
@@ -1439,33 +1450,59 @@ final class SaveManager {
             try (InputStream in = new FileInputStream(new File(base, selection.manifestSource))) { verifyAgainst(staging, Manifest.read(in)); }
         return selection;
     }
+    static final String FIXED_DIR = "sync";
     static final String GENERATION = "sync-";
     private static final Pattern GENERATION_NAME = Pattern.compile("sync-(\\d{1,18})");
     static long generationNumber(String dir) {
         java.util.regex.Matcher m = GENERATION_NAME.matcher(dir);
         return m.matches() ? Long.parseLong(m.group(1)) : -1;
     }
-    /** The folder as read: the newest complete generation (its manifest), or incomplete = the newest generation that
-     * has a manifest does not match it (a mixed or damaged copy), which must not be used. */
+    /** The folder as read: the fixed sync folder (or newest complete legacy sync-NNNNNN generation before migration),
+     * or incomplete = the folder has files/manifest that do not match (a mixed, torn or unmanifested copy), which must
+     * neither be imported nor silently overwritten. */
     static final class FolderState {
         String generation; Manifest manifest; boolean incomplete; String problem = "";
-        /** The highest generation number present (complete or not); the next push uses one more. */
+        /** The highest legacy generation number present (complete or not). */
         long highest;
     }
-    /** Each push writes a new sync-NNNNNN folder, its files first and its manifest (every file's size and SHA-256)
-     * last, and only then removes the older generations. So a generation without a readable manifest is an upload
-     * that never finished: it is skipped and the previous one still stands. A generation whose manifest names files
-     * that are missing or have another size is mixed: the folder is reported incomplete and nothing is taken from it. */
+    /** Reads the fixed sync/ folder first, falling back to legacy sync-NNNNNN folders during migration.
+     * A valid manifest must match every listed file's presence and size; otherwise the folder is reported incomplete.
+     * If sync/ holds files with a missing or torn manifest and no complete legacy generation exists as a fallback,
+     * the folder is also reported incomplete so user-placed files are never silently overwritten. */
     static FolderState readFolder(Store store) throws IOException {
         FolderState s = new FolderState();
+        boolean hasFixed = false;
         List<String> gens = new ArrayList<>();
         for (String d : store.dirs()) {
+            if (FIXED_DIR.equals(d)) { hasFixed = true; continue; }
             long n = generationNumber(d);
             if (n < 0) continue;
             gens.add(d);
             s.highest = Math.max(s.highest, n);
         }
         gens.sort((a, b) -> Long.compare(generationNumber(b), generationNumber(a)));
+        String fixedProblem = null;
+        if (hasFixed) {
+            Map<String, long[]> files = store.files(FIXED_DIR);
+            if (files.containsKey(MANIFEST)) {
+                Manifest m = null;
+                try (InputStream in = store.open(FIXED_DIR, MANIFEST)) { m = Manifest.read(in); }
+                catch (Invalid invalid) {
+                    if (invalid.code.equals("path_bytes") || invalid.code.equals("too_many")) throw invalid;
+                    fixedProblem = FIXED_DIR + "/" + MANIFEST;
+                }
+                if (m != null) {
+                    for (FileEntry e : m.files) {
+                        long[] f = files.get(e.path);
+                        if (f == null || f[0] != e.size) { s.incomplete = true; s.problem = FIXED_DIR + "/" + e.path; return s; }
+                    }
+                    s.generation = FIXED_DIR; s.manifest = m;
+                    return s;
+                }
+            } else if (!files.isEmpty()) {
+                fixedProblem = FIXED_DIR + "/" + MANIFEST;
+            }
+        }
         for (String gen : gens) {
             Map<String, long[]> files = store.files(gen);
             if (!files.containsKey(MANIFEST)) continue;
@@ -1473,7 +1510,7 @@ final class SaveManager {
             try (InputStream in = store.open(gen, MANIFEST)) { m = Manifest.read(in); }
             catch (Invalid invalid) {
                 if (invalid.code.equals("path_bytes") || invalid.code.equals("too_many")) throw invalid;
-                continue;   // a malformed manifest write can be an interrupted generation
+                continue;   // a malformed manifest write can be an interrupted legacy generation
             }
             for (FileEntry e : m.files) {
                 long[] f = files.get(e.path);
@@ -1481,6 +1518,9 @@ final class SaveManager {
             }
             s.generation = gen; s.manifest = m;
             return s;
+        }
+        if (fixedProblem != null) {
+            s.incomplete = true; s.problem = fixedProblem;
         }
         return s;
     }
@@ -1507,22 +1547,40 @@ final class SaveManager {
             throw invalid.code.equals("incomplete") ? invalid : new Invalid("incomplete", invalid.getMessage());
         } catch (IOException failed) { delete(staging); throw failed; }
     }
-    /** Upload a snapshot as generation highest + 1: files, then the manifest, then remove every other generation
-     * (complete, unfinished or mixed). Returns the new generation's name. */
+    /** Update the fixed sync/ folder in place: write only new or changed files, remove orphan files and empty
+     * subdirectories, write the manifest last, then remove any legacy sync-NNNNNN folders. Returns FIXED_DIR. */
     static String push(Store store, File snapshot, Manifest m, FolderState current) throws IOException {
         m.validate();
-        String gen = String.format(Locale.ROOT, GENERATION + "%06d", current.highest + 1);
-        store.createDir(gen);
-        for (FileEntry e : m.files) store.write(gen, e.path, new File(snapshot, e.path));
+        String target = FIXED_DIR;
+        boolean exists = store.dirs().contains(target);
+        if (!exists) store.createDir(target);
+        Map<String, long[]> existing = exists ? store.files(target) : java.util.Collections.emptyMap();
+        Map<String, FileEntry> previous = current != null && target.equals(current.generation)
+                && current.manifest != null && !current.incomplete ? current.manifest.byPath() : java.util.Collections.emptyMap();
+        for (FileEntry e : m.files) {
+            long[] onDisk = existing.get(e.path);
+            boolean unchanged = false;
+            if (onDisk != null && onDisk[0] == e.size) {
+                if (e.sameContent(previous.get(e.path))) unchanged = true;
+                else {
+                    try (InputStream in = store.open(target, e.path)) { unchanged = e.sha256.equals(sha256(in)); }
+                    catch (IOException unreadable) { unchanged = false; }
+                }
+            }
+            if (!unchanged) store.write(target, e.path, new File(snapshot, e.path));
+        }
+        Map<String, FileEntry> keep = m.byPath();
+        for (String path : existing.keySet())
+            if (!path.equals(MANIFEST) && !keep.containsKey(path)) store.deleteFile(target, path);
         File manifest = new File(snapshot.getParentFile(), snapshot.getName() + "-" + MANIFEST);
         try {
             m.writeAtomicValidated(manifest);
-            store.write(gen, MANIFEST, manifest);
+            store.write(target, MANIFEST, manifest);
         } finally { manifest.delete(); }
         for (String d : store.dirs())
-            if (!d.equals(gen) && generationNumber(d) >= 0)
-                try { store.deleteDir(d); } catch (IOException kept) { /* harmless: the newest complete generation wins */ }
-        return gen;
+            if (!d.equals(target) && generationNumber(d) >= 0)
+                try { store.deleteDir(d); } catch (IOException kept) { /* harmless: the fixed sync folder wins */ }
+        return target;
     }
     /** Slots described by a manifest (no pictures): slot_NN/progress.sav entries and their times. */
     static List<Slot> slots(Manifest m) {

@@ -160,6 +160,54 @@ public final class SaveMetadataProbe {
         String command=args[0]; File base=new File(args[1]); base.mkdirs();
         boolean direct=args.length<3 || args[2].equals("direct");
         Context context=new Context(new File(base,"private"),direct);
+        if(command.equals("mirror-inplace")) {
+            File root=SaveManager.saveRoot(context.getFilesDir()); root.mkdirs();
+            Files.write(new File(root,"option.sav").toPath(),new byte[]{1,2,3});
+            File slot0=new File(root,"slot_00"); slot0.mkdirs();
+            Files.write(new File(slot0,"progress.sav").toPath(),new byte[]{10,20,30,40});
+            File slot1=new File(root,"slot_01"); slot1.mkdirs();
+            Files.write(new File(slot1,"progress.sav").toPath(),new byte[]{50,60});
+            File mirror=new File(base,"mirror"); mirror.mkdirs();
+            SaveMirror.setFolder(context,Uri.parse(mirror.getPath()));
+            SaveMirror.Result r1=SaveMirror.sync(context,true);
+            File syncDir=new File(new File(mirror,SaveManager.TOP),"sync");
+            // Update one file, remove slot_01, add album/photo.jpg: second push updates in place without SAF " (1)" duplicates.
+            File untouched=new File(syncDir,"slot_00/progress.sav");
+            untouched.setLastModified(1600000000000L);
+            Files.write(new File(root,"option.sav").toPath(),new byte[]{4,5,6,7});
+            SaveManager.delete(slot1);
+            File album=new File(root,"album"); album.mkdirs();
+            Files.write(new File(album,"photo.jpg").toPath(),new byte[]{9,8,7});
+            SaveMirror.Result r2=SaveMirror.sync(context,true);
+            boolean noDup=true;
+            try (java.util.stream.Stream<Path> paths=Files.walk(syncDir.toPath())) {
+                noDup=paths.noneMatch(p -> p.getFileName().toString().contains(" (1)"));
+            }
+            boolean keptUnchanged=untouched.lastModified()==1600000000000L;
+            boolean orphanGone=!new File(syncDir,"slot_01").exists();
+            // Simulate PC in-place update: modify option.sav in sync/ and regenerate totk-native-saves.json.
+            Files.write(new File(syncDir,"option.sav").toPath(),new byte[]{99,98,97,96,95});
+            SaveManager.Manifest pcManifest=SaveManager.manifest(syncDir,null,"pc","Windows-PC",1700000005000L);
+            pcManifest.writeAtomic(new File(syncDir,SaveManager.MANIFEST));
+            SaveMirror.Result r3=SaveMirror.sync(context,true);
+            byte[] pulledOption=Files.readAllBytes(new File(root,"option.sav").toPath());
+            boolean pulledMatches=java.util.Arrays.equals(pulledOption,new byte[]{99,98,97,96,95});
+            // User drops unmanifested file in sync/ (no manifest): app must report incomplete and NOT overwrite user files.
+            new File(syncDir,SaveManager.MANIFEST).delete();
+            Files.write(new File(syncDir,"option.sav").toPath(),new byte[]{42});
+            SaveMirror.Result r4=SaveMirror.sync(context,true);
+            boolean userFilePreserved=java.util.Arrays.equals(Files.readAllBytes(new File(syncDir,"option.sav").toPath()),new byte[]{42});
+            System.out.println("r1="+r1.action);
+            System.out.println("r2="+r2.action);
+            System.out.println("no_dup="+noDup);
+            System.out.println("kept_unchanged="+keptUnchanged);
+            System.out.println("orphan_gone="+orphanGone);
+            System.out.println("r3="+r3.action);
+            System.out.println("pulled_matches="+pulledMatches);
+            System.out.println("r4="+r4.action);
+            System.out.println("user_preserved="+userFilePreserved);
+            return;
+        }
         if(command.equals("store-list")) {
             File top=new File(base,"top"), generation=new File(top,"sync-000001"); generation.mkdirs();
             for(String name:new String[]{"option.sav",".option.sav.partial","slot_00/.caption.sav.partial","album/.upload.partial/photo.jpg"}) {

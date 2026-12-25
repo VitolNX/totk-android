@@ -29,10 +29,10 @@ import java.util.Map;
 
 /** The save folder ("mirror"): the game keeps saving privately; this copies the save set to a folder the player picked
  * (Storage Access Framework tree, persisted grant) after every in-game save and from the menu, and brings a newer copy
- * from the folder back before the game starts. Layout: <picked>/TotK Native saves/sync-NNNNNN/ holding the save root's
- * files and totk-native-saves.json; each sync writes a new generation and its manifest last, then removes the older
- * ones (SaveManager.readFolder/push), so a crash mid-upload never leaves a copy that could be taken for complete and no
- * provider rename is needed. <private>/save-sync.json records the content at the last successful sync.
+ * from the folder back before the game starts. Layout: <picked>/TotK Native saves/sync/ holding the save root's
+ * files and totk-native-saves.json; each sync updates only changed files in place, removes orphans, writes the manifest
+ * last, and cleans up any legacy sync-NNNNNN folders (SaveManager.readFolder/push). <private>/save-sync.json records
+ * the content at the last successful sync.
  * Runs in both processes: the menu (":setup") and the game (Watcher); state/mirror.lock serialises them.
  * Nothing is deleted when the folder is unavailable, incomplete or a step fails. */
 public final class SaveMirror {
@@ -276,7 +276,7 @@ public final class SaveMirror {
         try {
             if (m.files.isEmpty()) { status(context, OK, ""); return new Result("none"); }
             s.ensureStore();
-            Log.i(TAG, "push: start generation " + (s.folderState.highest + 1) + ", " + m.files.size() + " files" + (s.direct != null ? " (direct)" : " (provider)"));
+            Log.i(TAG, "push: start " + SaveManager.FIXED_DIR + ", " + m.files.size() + " files" + (s.direct != null ? " (direct)" : " (provider)"));
             String gen = SaveManager.push(s.store, snap, m, s.folderState);
             writeSync(context, m);
             status(context, OK, "");
@@ -601,11 +601,63 @@ public final class SaveMirror {
                 }
                 parent = dirId(sub);
             }
-            folder.write(folder.create(parent, "application/octet-stream", path.substring(cut + 1)), source);
+            String name = path.substring(cut + 1);
+            String key = dir + "/" + path;
+            Doc existing = fileDocs.get(key);
+            if (existing != null && !existing.dir()) {
+                folder.write(existing.id, source);
+                return;
+            }
+            Doc reusable = null;
+            for (Doc d : folder.children(parent)) {
+                if (!name.equals(d.name)) continue;
+                if (d.dir()) {
+                    folder.delete(d.id);
+                    dirIds.keySet().removeIf(k -> k.equals(key) || k.startsWith(key + "/"));
+                } else if (reusable == null) {
+                    reusable = d;
+                } else {
+                    folder.delete(d.id);
+                }
+            }
+            if (reusable != null) {
+                folder.write(reusable.id, source);
+                fileDocs.put(key, reusable);
+                return;
+            }
+            String id = folder.create(parent, "application/octet-stream", name);
+            folder.write(id, source);
+            Doc created = folder.doc(id);
+            if (created != null) fileDocs.put(key, created);
+        }
+        @Override public void deleteFile(String dir, String path) throws IOException {
+            String key = dir + "/" + path;
+            Doc doc = fileDocs.remove(key);
+            int cut = path.lastIndexOf('/');
+            if (doc == null) {
+                String parentDir = cut < 0 ? dir : dir + "/" + path.substring(0, cut);
+                try { doc = folder.child(dirId(parentDir), path.substring(cut + 1)); }
+                catch (FileNotFoundException missing) { return; }
+            }
+            if (doc != null) folder.delete(doc.id);
+            String sub = cut < 0 ? dir : dir + "/" + path.substring(0, cut);
+            while (!sub.equals(dir)) {
+                String subId = dirIds.get(sub);
+                if (subId == null) {
+                    try { subId = dirId(sub); } catch (FileNotFoundException missing) { break; }
+                }
+                if (!folder.children(subId).isEmpty()) break;
+                folder.delete(subId);
+                dirIds.remove(sub);
+                int prev = sub.lastIndexOf('/');
+                if (prev < 0) break;
+                sub = sub.substring(0, prev);
+            }
         }
         @Override public void deleteDir(String dir) throws IOException {
             folder.delete(dirId(dir));
             dirIds.keySet().removeIf(k -> k.equals(dir) || k.startsWith(dir + "/"));
+            fileDocs.keySet().removeIf(k -> k.startsWith(dir + "/"));
         }
     }
 }
